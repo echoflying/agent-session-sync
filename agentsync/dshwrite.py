@@ -728,11 +728,29 @@ def session_log_path(dsh_root: str, cwd: str | None, session_id: str) -> str:
     return os.path.join(str(dsh_root), proj, encode_segment(session_id), "session.jsonl.zstd")
 
 
+def _compress_frame_cli(payload: bytes) -> bytes:
+    """无 zstandard 模块时退回 zstd CLI 压帧（-C 带校验和，-c 输出到 stdout）。"""
+    import shutil
+    import subprocess
+
+    exe = shutil.which("zstd")
+    if not exe:
+        raise ImportError("zstandard 模块未安装，且 PATH 中找不到 zstd CLI")
+    p = subprocess.run([exe, "-C", "-q", "-c"], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        raise RuntimeError("zstd CLI 压缩失败: " + p.stderr.decode("utf-8", "replace")[:300])
+    return p.stdout
+
+
 def _compress_frame(payload: str) -> bytes:
-    import zstandard as zstd
+    data = payload.encode("utf-8")
+    try:
+        import zstandard as zstd
+    except ImportError:  # PEP 668 环境装不上 zstandard 时，退回 zstd CLI
+        return _compress_frame_cli(data)
 
     c = zstd.ZstdCompressor(write_checksum=True, write_content_size=True)
-    return c.compress(payload.encode("utf-8"))
+    return c.compress(data)
 
 
 def read_log_events(path: str) -> tuple[dict | None, list[dict]]:

@@ -51,9 +51,26 @@ def _parse_jsonl(text: str) -> list[dict]:
     return out
 
 
+def _zstd_decode_all_cli(data: bytes) -> bytes:
+    """无 zstandard 模块时退回 zstd CLI（stdin 喂入，多帧拼接同样支持）。"""
+    import shutil
+    import subprocess
+
+    exe = shutil.which("zstd")
+    if not exe:
+        raise ImportError("zstandard 模块未安装，且 PATH 中找不到 zstd CLI")
+    p = subprocess.run([exe, "-dc", "-"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        raise RuntimeError("zstd CLI 解码失败: " + p.stderr.decode("utf-8", "replace")[:300])
+    return p.stdout
+
+
 def _zstd_decode_all(data: bytes) -> bytes:
     """解压多帧 zstd（dsh 每次落盘一帧，文件是多帧拼接）。"""
-    import zstandard as zstd
+    try:
+        import zstandard as zstd
+    except ImportError:  # PEP 668 环境装不上 zstandard 时，退回 zstd CLI
+        return _zstd_decode_all_cli(data)
 
     try:
         reader = zstd.ZstdDecompressor().stream_reader(io.BytesIO(data), read_across_frames=True)
@@ -450,6 +467,10 @@ def _read_dsh_file(path: str) -> Session | None:
                 if isinstance(b, dict) and b.get("type") == "tool-result":
                     call_id = b.get("toolCallId") or call_id
                     inner = b.get("content") or []
+            if not call_id and msg.get("toolCallId"):
+                # v4 格式：toolCallId 从 content 块内上移到 message 顶层，content 直接承载结果
+                call_id = str(msg.get("toolCallId"))
+                inner = msg.get("content") or []
             step = call_steps.get(call_id)
             if step is None:
                 continue
@@ -498,7 +519,8 @@ def read_dsh(sessions_root, include_subagents: bool = False, include_archived: b
     prune 口径（webui 卡片「导入/原生」拆分、prune --pick 浏览删除）。
     """
     root = str(sessions_root)
-    paths = sorted(glob.glob(os.path.join(root, "*", "*", "session.jsonl*")))
+    # session*.jsonl*：匹配 session.jsonl(.zstd)（v1-3）与 session.v4.jsonl.zstd（dsh 0.2.x 版本命名）
+    paths = sorted(glob.glob(os.path.join(root, "*", "*", "session*.jsonl*")))
     if not paths:
         return []
     workers = min(6, (os.cpu_count() or 4), len(paths))
