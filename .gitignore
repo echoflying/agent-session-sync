@@ -23,6 +23,12 @@ reference/
 *.agentsync-tmp
 *.log
 
+# ===== 本地状态库（DSH req 工具等生成的活库，含本机路径与真实提问，绝不入库）=====
+# docs/reqstore.sqlite 由宿主 req 工具按工作区自动生成，不属于本项目代码
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
 # ===== Python =====
 __pycache__/
 *.pyc

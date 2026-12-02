@@ -419,8 +419,14 @@ def _read_dsh_file(path: str) -> Session | None:
         elif t == "user/message":
             if cur_turn is not None and not cur_turn.prompt:
                 src = data.get("source") or {}
-                if src.get("kind") == "plugin":
-                    continue  # 导入时注入的环境声明，重导出时跳过
+                # 导入时注入的环境声明：旧格式 source.kind=plugin；
+                # dsh v4 不允许 plugin kind，新格式归为 user 但 id 以 :env 结尾。
+                is_env_note = (
+                    src.get("kind") == "plugin"
+                    or (isinstance(data.get("id"), str) and data.get("id").endswith(":env"))
+                )
+                if is_env_note:
+                    continue  # 环境声明不冒充会话首问，重导出时跳过
                 blocks = data.get("content") if isinstance(data.get("content"), list) else []
                 text = "\n".join(
                     b.get("text", "")
@@ -435,6 +441,10 @@ def _read_dsh_file(path: str) -> Session | None:
                 cur_turn = Turn(prompt="", time=o.get("time") or 0)
                 turns.append(cur_turn)
             cur_step = Step()
+            # 保留 dsh 源 assistant/message 的完整原始 data（含 stream/usage/replayState），
+            # 写回 dsh 时原样恢复才能通过 v4 的 embedded-stream 一致性校验。
+            if isinstance(data, dict):
+                cur_step.assistant_data = data
             src = msg.get("source") or {}
             if isinstance(src.get("model"), str):
                 cur_step.model = src["model"]
@@ -454,11 +464,12 @@ def _read_dsh_file(path: str) -> Session | None:
             if cur_step is None:
                 cur_step = Step()
                 cur_turn.steps.append(cur_step)
-            mapped = {"id": data.get("callId") or "", "name": data.get("name") or "unknown", "arguments": data.get("arguments") or "{}"}
-            cur_step.content.append({"type": "tool-call", **mapped})
-            cur_step.tool_calls.append(mapped)
-            if mapped["id"]:
-                call_steps[mapped["id"]] = cur_step
+            # tool-call 的广告已由 assistant/message 的 content 块收集（含 name/arguments）；
+            # 这里只登记 callId→step 映射供 tool/result 配对，不再重复 append，否则
+            # step.tool_calls 会重复、写回时生成重复 tool/call 事件被 dsh v4 拒绝。
+            call_id = data.get("callId") or ""
+            if call_id:
+                call_steps[call_id] = cur_step
         elif t == "tool/result":
             msg = data.get("message") if isinstance(data.get("message"), dict) else {}
             call_id = ""

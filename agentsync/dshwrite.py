@@ -65,6 +65,23 @@ def mint_session_id(source_id: str) -> str:
     return "import-" + (slug or str(int(time.time() * 1000)))
 
 
+def _dedupe_tool_call_blocks(content: list[dict]) -> list[dict]:
+    """assistant content 里的 tool-call 块按 id 去重（保留首个）。
+
+    dsh v4 要求同一 assistant/message 内每个 tool-call id 只广告一次；
+    源会话（尤其中途模型切换/重放）可能残留重复块，写回前兜底去重。
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    for block in content or []:
+        if isinstance(block, dict) and block.get("type") == "tool-call" and isinstance(block.get("id"), str):
+            if block["id"] in seen:
+                continue
+            seen.add(block["id"])
+        out.append(block)
+    return out
+
+
 # ── 事件合成 ─────────────────────────────────────────────────────────────
 
 
@@ -80,11 +97,15 @@ def synthesize(
     now = int(time.time() * 1000)
     sid = mint_session_id(sess.source_id)
     meta = {
-        "version": 0,
+        # dsh v4 会话 header：version 必须与文件名 generation 一致（4），
+        # 且 isSeeded / agentPreset 为必填/常规字段，缺失会被后端拒绝加载。
+        "version": 4,
         "id": sid,
         "sourceId": sess.source_id,
         "createdAt": sess.created_at or now,
+        "isSeeded": False,
         "delegationDepth": 0,
+        "agentPreset": "standard",
     }
     if sess.cwd:
         meta["cwd"] = sess.cwd
@@ -135,7 +156,9 @@ def synthesize(
                     "id": f"import:{sid}:env",
                     "role": "user",
                     "content": [{"type": "text", "text": note}],
-                    "source": {"kind": "plugin", "plugin": "chat-import"},
+                    # dsh v4 拒绝 kind=plugin 的 source（retired plugin wrapper），
+                    # 须用 producer-owned kind；环境提示对用户可见，归为 user。
+                    "source": {"kind": "user"},
                 },
                 surface=True,
             )
@@ -177,21 +200,48 @@ def synthesize(
                     surface=True,
                     ts=turn_ts,
                 )
-            push(
-                "assistant/message",
-                {
-                    "turn": i,
-                    "step": j,
-                    "message": {
-                        "id": f"import:{sid}:a{i}:{j}",
-                        "role": "assistant",
-                        "content": step.content,
-                        "source": {"kind": "model", "provider": provider, "model": step.model or mname},
+            adata = step.assistant_data
+            if isinstance(adata, dict) and adata.get("stream") is not None:
+                # dsh 源保真：assistant/message 的 embedded stream/usage/replayState 来自源原始 data。
+                # dsh v4 校验 message.content/usage/source.replayState 必须与 stream 展开结果一致，
+                # 因此 content 也用源原始值（不做去重，保持与 stream 的一致性）。
+                src_msg = adata.get("message") if isinstance(adata.get("message"), dict) else {}
+                src_src = src_msg.get("source") if isinstance(src_msg.get("source"), dict) else {}
+                msg = {
+                    "id": f"import:{sid}:a{i}:{j}",
+                    "role": "assistant",
+                    "content": src_msg.get("content", step.content),
+                    "source": {
+                        "kind": src_src.get("kind", "model"),
+                        **({"provider": src_src.get("provider")} if src_src.get("provider") is not None else {}),
+                        **({"model": src_src.get("model")} if src_src.get("model") is not None else {}),
+                        **({"replayState": src_src.get("replayState")} if src_src.get("replayState") is not None else {}),
                     },
-                },
-                surface=True,
-                ts=turn_ts,
-            )
+                }
+                a_body = {"turn": i, "step": j, "message": msg}
+                if adata.get("stream") is not None:
+                    a_body["stream"] = adata["stream"]
+                if adata.get("usage") is not None:
+                    a_body["usage"] = adata["usage"]
+                push("assistant/message", a_body, surface=True, ts=turn_ts)
+            else:
+                push(
+                    "assistant/message",
+                    {
+                        "turn": i,
+                        "step": j,
+                        "message": {
+                            "id": f"import:{sid}:a{i}:{j}",
+                            "role": "assistant",
+                            # dsh v4 校验每个 tool-call id 在同一 assistant/message 内只广告一次；
+                            # 源会话 content 可能含重复 tool-call 块（历史数据问题），这里按 id 去重。
+                            "content": _dedupe_tool_call_blocks(step.content),
+                            "source": {"kind": "model", "provider": provider, "model": step.model or mname},
+                        },
+                    },
+                    surface=True,
+                    ts=turn_ts,
+                )
             for tc in step.tool_calls:
                 ev = push(
                     "tool/call",
@@ -199,7 +249,13 @@ def synthesize(
                     ts=turn_ts,
                 )
                 call_seq_by_id[tc["id"]] = ev["seq"]
+            emitted_results: set[str] = set()
             for tr in step.tool_results:
+                # dsh v4 每个 tool-call id 只消费一次；源会话可能残留重复 tool/result，
+                # 写回前去重（保留首个），避免第二个 result 报 "no advertised tool lifecycle"。
+                if tr.tool_call_id in emitted_results:
+                    continue
+                emitted_results.add(tr.tool_call_id)
                 push(
                     "tool/result",
                     {
@@ -207,15 +263,12 @@ def synthesize(
                         "step": j,
                         "message": {
                             "id": f"import:{sid}:t{i}:{j}:{tr.tool_call_id}",
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "tool-result",
-                                    "toolCallId": tr.tool_call_id,
-                                    "content": tr.content,
-                                    **({"isError": True} if tr.is_error else {}),
-                                }
-                            ],
+                            # dsh v4 tool/result 是 first-class tool-role message：
+                            # role=tool、顶层 toolCallId、content 直接承载结果数组（无 tool-result wrapper）。
+                            "role": "tool",
+                            "toolCallId": tr.tool_call_id,
+                            "content": tr.content,
+                            **({"isError": True} if tr.is_error else {}),
                             "source": {"kind": "tool", "callId": tr.tool_call_id},
                         },
                     },
@@ -234,8 +287,10 @@ def synthesize(
                         "step": j,
                         "message": {
                             "id": f"import:{sid}:t{i}:{j}:{tc['id']}",
-                            "role": "user",
-                            "content": [{"type": "tool-result", "toolCallId": tc["id"], "content": []}],
+                            # v4 first-class tool-role message（同真实 result）
+                            "role": "tool",
+                            "toolCallId": tc["id"],
+                            "content": [],
                             "source": {"kind": "tool", "callId": tc["id"]},
                         },
                     },
@@ -261,11 +316,17 @@ def synthesize(
         push("session/title", {"title": title, "messageSeqs": [], "source": {"kind": "user"}})
 
     stats = {
+        # 环境变更提示（id 以 :env 结尾）不算真实对话消息；dsh v4 不允许 kind=plugin
+        # 的 source，环境提示归为 user，故改按消息 id 排除以保持口径。
         "messages": sum(
             1
             for e in events
             if e["type"] in ("user/message", "assistant/message", "tool/result")
-            and not (isinstance(e["data"].get("source"), dict) and e["data"]["source"].get("kind") == "plugin")
+            and not (
+                e["type"] == "user/message"
+                and isinstance(e["data"].get("id"), str)
+                and e["data"]["id"].endswith(":env")
+            )
         ),
         "toolCalls": sum(1 for e in events if e["type"] == "tool/call"),
         "estimatedTokens": estimate_tokens(""),
@@ -327,7 +388,7 @@ def plan_title_backfill(dsh_root: str, only_imports: bool = True) -> dict:
     existing = pc.get("tables", {}).get("sessions", {})
     backfill: dict[str, dict] = {}
 
-    for path in sorted(_glob.glob(os.path.join(str(dsh_root), "*", "import-*", "session.jsonl*"))):
+    for path in sorted(_glob.glob(os.path.join(str(dsh_root), "*", "import-*", "session*.jsonl*"))):
         sid = os.path.basename(os.path.dirname(path))
         old = existing.get(sid, {})
         old_row = (old.get("rows") or {}).get("title")
@@ -427,7 +488,7 @@ def plan_prune(dsh_root: str, sources: dict[str, set[str]] | None = None,
     cutoff_ms = (int(_time.time() * 1000) - int(older_than_days) * 86400000) if older_than_days else 0
     detail: dict[str, dict] = {}
     paths: dict[str, str] = {}
-    for path in sorted(_glob.glob(os.path.join(str(dsh_root), "*", pattern, "session.jsonl*"))):
+    for path in sorted(_glob.glob(os.path.join(str(dsh_root), "*", pattern, "session*.jsonl*"))):
         sid = os.path.basename(os.path.dirname(path))
         if not include_native and not sid.startswith("import-"):
             continue
@@ -604,7 +665,7 @@ def plan_attach(dsh_root: str, only_imports: bool = True) -> dict:
     create: dict[str, list[str]] = {}   # 新 path -> [session_id]（path 不存在目录的剔除）
     skip: dict[str, list[str]] = {}     # 原因 -> [session_id]
 
-    for path in sorted(_glob.glob(os.path.join(str(dsh_root), "*", "import-*", "session.jsonl*"))):
+    for path in sorted(_glob.glob(os.path.join(str(dsh_root), "*", "import-*", "session*.jsonl*"))):
         sid = os.path.basename(os.path.dirname(path))
         try:
             header, _ = read_log_events(path)
@@ -725,7 +786,9 @@ def dsh_process_running() -> bool:
 
 def session_log_path(dsh_root: str, cwd: str | None, session_id: str) -> str:
     proj = "_no-cwd" if not cwd else project_key(cwd)
-    return os.path.join(str(dsh_root), proj, encode_segment(session_id), "session.jsonl.zstd")
+    # dsh v4 会话日志文件名带 generation 段（session.vN.jsonl.zstd）；
+    # v0 的 session.jsonl.zstd 在 dsh v4 后端下不会被识别/加载。
+    return os.path.join(str(dsh_root), proj, encode_segment(session_id), "session.v4.jsonl.zstd")
 
 
 def _compress_frame_cli(payload: bytes) -> bytes:
@@ -847,11 +910,15 @@ def apply_write(plan: dict) -> str:
         header_line = json.dumps(
             {
                 "type": "session",
-                "version": meta.get("version", 0),
+                "version": meta.get("version", 4),
                 "id": meta["id"],
                 "createdAt": meta["createdAt"],
                 **({"cwd": meta["cwd"]} if meta.get("cwd") else {}),
+                # dsh v4 必填字段：isSeeded（不可继承事件=flse）+ delegationDepth；
+                # agentPreset 常规为 "standard"。缺 isSeeded 会被后端当坏日志跳过。
+                "isSeeded": meta.get("isSeeded", False),
                 "delegationDepth": meta.get("delegationDepth", 0),
+                **({"agentPreset": meta["agentPreset"]} if meta.get("agentPreset") else {}),
             },
             ensure_ascii=False,
         )

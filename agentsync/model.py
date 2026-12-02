@@ -78,6 +78,10 @@ class Step:
     tool_calls: list[dict] = field(default_factory=list)       # {id,name,arguments}
     tool_results: list[ToolResult] = field(default_factory=list)
     model: str | None = None
+    # dsh 源保真：assistant/message 的完整原始 data（含 stream/usage/replayState）。
+    # dsh v4 要求 assistant/message 携带 embedded stream，且 content/usage/replayState
+    # 必须与 stream 展开结果一致——直接保留源 data 写回才能通过校验；其他源无此字段。
+    assistant_data: dict | None = None
 
 
 @dataclass
